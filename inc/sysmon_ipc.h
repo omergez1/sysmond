@@ -2,23 +2,34 @@
 #define SYSMON_IPC_H
 
 /*
- * sysmon_ipc.h - data sent from the sensors to sysmond (v3).
+ * sysmon_ipc.h - data sent from the sensors to sysmond (v4).
  *
- * Each sensor writes one whole struct at a time, as raw bytes, to its
- * channel. All structs are far smaller than PIPE_BUF (4096 bytes), so the
- * kernel guarantees each write arrives in one piece, never mixed with
- * another write.
+ * Each sensor sends one struct per message to its own POSIX message queue.
+ * sysmond creates the queues (one message = exactly one struct) before it
+ * starts the sensors, and removes them when it stops.
  *
- *   mem_sensor  -> anonymous pipe (fd number given in argv[1]) -> MemData
- *   cpu_sensor  -> CPU_FIFO_PATH                               -> CpuData
- *   proc_sensor -> PROC_FIFO_PATH                              -> ProcData
+ *   mem_sensor  -> MEM_QUEUE_NAME  -> MemData
+ *   cpu_sensor  -> CPU_QUEUE_NAME  -> CpuData
+ *   proc_sensor -> PROC_QUEUE_NAME -> ProcData
+ *
+ * Queue names must start with '/'. While they exist they are visible as
+ * files in /dev/mqueue (without the leading '/').
  */
 
-#define CPU_FIFO_PATH  "/tmp/sysmon_cpu.fifo"
-#define PROC_FIFO_PATH "/tmp/sysmon_proc.fifo"
+#define MEM_QUEUE_NAME  "/sysmon_mem_mq"
+#define CPU_QUEUE_NAME  "/sysmon_cpu_mq"
+#define PROC_QUEUE_NAME "/sysmon_proc_mq"
 
-#define SYSMON_VERSION  "3.0"
+#define MAX_MESSAGES 10         /* capacity of each queue */
+
+#define SYSMON_VERSION  "4.0"
 #define SAMPLE_INTERVAL 1       /* seconds between sensor samples */
+
+/* Message priorities. A higher number is delivered first. cpu_sensor sends
+ * PRIO_HIGH while the 1-minute load average is above CPU_HIGH_LOAD. */
+#define PRIO_NORMAL     1
+#define PRIO_HIGH       10
+#define CPU_HIGH_LOAD   1.50
 
 typedef struct {
     long mem_total;

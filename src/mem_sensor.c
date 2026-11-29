@@ -1,16 +1,16 @@
 /*
  * mem_sensor - reads memory metrics from /proc/meminfo every SAMPLE_INTERVAL
- * seconds and writes them as a binary MemData struct to a file descriptor.
+ * seconds and sends them as one MemData message to the POSIX message queue
+ * MEM_QUEUE_NAME, which sysmond creates and reads.
  *
- * Usage: mem_sensor [fd]
- *   fd  the write end of the anonymous pipe that sysmond created and passed
- *       in. Defaults to standard output (fd 1), which lets you test the
- *       sensor by hand:  ./bin/mem_sensor | xxd
+ * It stops cleanly (mq_close, exit 0) on SIGTERM or SIGINT, and by itself
+ * if sysmond is gone.
  */
 
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
+#include <mqueue.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,68 +69,55 @@ static int read_meminfo(MemData *data)
     return 0;
 }
 
-/* write() may write fewer bytes than asked, or be interrupted by a signal
- * (EINTR). Keep going until everything is written.
- * Returns 0 on success, -1 on error. */
-static int write_full(int fd, const void *buf, size_t len)
+/* Set by SIGTERM (sysmond stopping us) or SIGINT (Ctrl+C). */
+static volatile sig_atomic_t stop_requested = 0;
+
+static void on_stop_signal(int sig)
 {
-    const char *p = buf;
-    while (len > 0) {
-        ssize_t n = write(fd, p, len);
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            return -1;
-        }
-        p += n;
-        len -= (size_t)n;
-    }
-    return 0;
+    (void)sig;
+    stop_requested = 1;
 }
 
-/* Parse the fd argument. Returns the fd, or -1 if it isn't a valid number. */
-static int parse_fd(const char *s)
+int main(void)
 {
-    char *end;
-    errno = 0;
-    long v = strtol(s, &end, 10);
-    if (errno != 0 || end == s || *end != '\0' || v < 0 || v > INT_MAX)
-        return -1;
-    return (int)v;
-}
+    /* No SA_RESTART: the signal also cuts sleep() short, so we stop at once. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
 
-int main(int argc, char *argv[])
-{
-    int fd = STDOUT_FILENO;
+    /* A message queue doesn't tell a writer when its reader is gone (there
+     * is no SIGPIPE as with a pipe). So remember who our parent is: if
+     * sysmond dies, we get a new parent and stop. */
+    pid_t parent = getppid();
 
-    if (argc > 2) {
-        fprintf(stderr, "usage: %s [fd]\n", argv[0]);
-        return EXIT_FAILURE;
-    }
-    if (argc == 2) {
-        fd = parse_fd(argv[1]);
-        if (fd < 0) {
-            fprintf(stderr, "mem_sensor: invalid fd '%s'\n", argv[1]);
-            return EXIT_FAILURE;
-        }
-    }
-    /* F_GETFD fails if the descriptor isn't open. */
-    if (fcntl(fd, F_GETFD) == -1) {
-        fprintf(stderr, "mem_sensor: fd %d is not open\n", fd);
+    /* No O_CREAT: sysmond creates the queue; if it doesn't exist, fail.
+     * O_NONBLOCK: if the queue is full (sysmond isn't reading), mq_send()
+     * fails with EAGAIN instead of waiting forever. */
+    mqd_t mq = mq_open(MEM_QUEUE_NAME, O_WRONLY | O_NONBLOCK);
+    if (mq == (mqd_t)-1) {
+        perror("mem_sensor: mq_open " MEM_QUEUE_NAME);
         return EXIT_FAILURE;
     }
 
+    int status = EXIT_SUCCESS;
     MemData data;
-    while (1) {
-        if (read_meminfo(&data) == 0) {
-            /* If sysmond has exited, the pipe has no reader and this write
-             * raises SIGPIPE, which ends this process. That's what we want:
-             * a sensor should not outlive its supervisor. */
-            if (write_full(fd, &data, sizeof(data)) != 0) {
-                perror("mem_sensor: write");
-                return EXIT_FAILURE;
-            }
+
+    while (!stop_requested && getppid() == parent) {
+        if (read_meminfo(&data) == 0 &&
+            mq_send(mq, (const char *)&data, sizeof(data), PRIO_NORMAL) != 0 &&
+            errno != EAGAIN && errno != EINTR) {
+            /* EAGAIN: queue full, this sample is dropped. EINTR: a signal;
+             * the loop condition handles it. Anything else is an error. */
+            perror("mem_sensor: mq_send");
+            status = EXIT_FAILURE;
+            break;
         }
         sleep(SAMPLE_INTERVAL);
     }
+
+    mq_close(mq);
+    return status;
 }

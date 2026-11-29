@@ -1,30 +1,30 @@
 /*
- * sysmond (v3) - supervisor and IPC receiver.
+ * sysmond (v4) - supervisor and IPC receiver over POSIX message queues.
  *
  * On startup it:
- *   1. creates the named pipes CPU_FIFO_PATH and PROC_FIFO_PATH (mkfifo)
- *   2. creates an anonymous pipe and starts mem_sensor with fork + execve,
- *      passing the pipe's write end as argv[1]
- *   3. starts cpu_sensor and proc_sensor with fork + execve
- *   4. opens both FIFOs for reading
- * Then it waits on all three channels with poll(), keeps the newest MemData /
- * CpuData / ProcData it receives, and redraws a report every second.
+ *   1. creates three message queues (MEM/CPU/PROC_QUEUE_NAME) with room for
+ *      MAX_MESSAGES messages of exactly one struct each, and opens them for
+ *      reading
+ *   2. starts mem_sensor, cpu_sensor and proc_sensor with fork + execve
+ * Then it waits on all three queues with poll(), keeps the newest MemData /
+ * CpuData / ProcData it receives (and its priority), and redraws a report
+ * every second.
  *
  * If a sensor dies, sysmond keeps running and reports it as SENSOR DOWN.
- * On SIGINT (Ctrl+C) or SIGTERM it stops every sensor, reaps it with
- * waitpid(), closes all descriptors and removes the FIFO files.
+ * On SIGINT (Ctrl+C) or SIGTERM it stops every sensor with SIGTERM, reaps it
+ * with waitpid(), closes the queues (mq_close) and removes them (mq_unlink).
  */
 
 #include <errno.h>
 #include <fcntl.h>
 #include <libgen.h>
 #include <limits.h>
+#include <mqueue.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -36,6 +36,7 @@ extern char **environ;      /* the current environment, passed to execve() */
 
 #define REDRAW_MS    1000   /* time between reports */
 #define STALE_AFTER  3      /* seconds without data before flagging it */
+#define MSG_BUF_SIZE 64     /* receive buffer; at least every queue's mq_msgsize */
 
 /* ---------- the sensors ---------- */
 
@@ -43,15 +44,17 @@ enum { MEM, CPU, PROC, NUM_SENSORS };
 
 struct sensor {
     const char *name;     /* program name, in the same folder as sysmond */
-    const char *channel;  /* how its data arrives, for the report */
+    const char *queue;    /* its message queue */
     pid_t  pid;           /* child PID, or 0 if it was never started */
     int    alive;         /* 1 until waitpid() reports that it ended */
     int    status;        /* waitpid() status, valid once alive == 0 */
-    int    fd;            /* our read end of its channel, or -1 if closed */
+    mqd_t  mq;            /* our read descriptor, or (mqd_t)-1 */
+    int    made_queue;    /* 1 if this run created the queue (so we remove it) */
     void  *data;          /* where its newest struct is stored */
-    size_t size;          /* size of that struct */
-    int    have_data;     /* 1 once a struct has arrived */
-    time_t last_rx;       /* when the newest struct arrived */
+    size_t size;          /* size of that struct = the queue's message size */
+    int    have_data;     /* 1 once a message has arrived */
+    time_t last_rx;       /* when the newest message arrived */
+    unsigned last_prio;   /* priority of the newest message */
 };
 
 static MemData  mem_data;
@@ -59,24 +62,105 @@ static CpuData  cpu_data;
 static ProcData proc_data;
 
 static struct sensor sensors[NUM_SENSORS] = {
-    [MEM]  = { "mem_sensor",  "anonymous pipe",  0, 0, 0, -1,
-               &mem_data,  sizeof(MemData),  0, 0 },
-    [CPU]  = { "cpu_sensor",  CPU_FIFO_PATH,     0, 0, 0, -1,
-               &cpu_data,  sizeof(CpuData),  0, 0 },
-    [PROC] = { "proc_sensor", PROC_FIFO_PATH,    0, 0, 0, -1,
-               &proc_data, sizeof(ProcData), 0, 0 },
+    [MEM]  = { .name = "mem_sensor",  .queue = MEM_QUEUE_NAME,  .mq = (mqd_t)-1,
+               .data = &mem_data,  .size = sizeof(MemData) },
+    [CPU]  = { .name = "cpu_sensor",  .queue = CPU_QUEUE_NAME,  .mq = (mqd_t)-1,
+               .data = &cpu_data,  .size = sizeof(CpuData) },
+    [PROC] = { .name = "proc_sensor", .queue = PROC_QUEUE_NAME, .mq = (mqd_t)-1,
+               .data = &proc_data, .size = sizeof(ProcData) },
 };
 
 /* ---------- signals ---------- */
 
-/* The handler only sets this flag. The real cleanup runs in main(), because
- * very few functions are safe to call from inside a signal handler. */
+/* The handler only sets this flag. The real cleanup (SIGTERM to the sensors,
+ * waitpid, mq_close, mq_unlink) runs in main(), because very few functions
+ * are safe to call from inside a signal handler. */
 static volatile sig_atomic_t stop_requested = 0;
 
 static void on_stop_signal(int sig)
 {
     (void)sig;
     stop_requested = 1;
+}
+
+/* ---------- message queues ---------- */
+
+/* Create a fresh queue for a sensor and open it for reading.
+ * A queue left over from a run that was killed is removed first, so the new
+ * one always has our attributes. Returns 0 on success, -1 on failure. */
+static int create_queue(struct sensor *s)
+{
+    if (mq_unlink(s->queue) != 0 && errno != ENOENT) {
+        fprintf(stderr, "sysmond: mq_unlink %s: %s\n", s->queue, strerror(errno));
+        return -1;
+    }
+
+    struct mq_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.mq_maxmsg  = MAX_MESSAGES;     /* how many messages it can hold */
+    attr.mq_msgsize = (long)s->size;    /* the size of one message */
+
+    /* O_EXCL: fail rather than open someone else's queue with other
+     * attributes. O_NONBLOCK: mq_receive() returns EAGAIN when the queue is
+     * empty instead of waiting, so one quiet sensor can't block the others. */
+    s->mq = mq_open(s->queue, O_CREAT | O_EXCL | O_RDONLY | O_NONBLOCK, 0666,
+                    &attr);
+    if (s->mq == (mqd_t)-1) {
+        fprintf(stderr, "sysmond: mq_open %s: %s\n", s->queue, strerror(errno));
+        return -1;
+    }
+    s->made_queue = 1;
+    return 0;
+}
+
+/* Receive every message waiting in a sensor's queue and keep the newest.
+ * mq_receive() always returns one whole message: no partial reads. */
+static void drain_queue(struct sensor *s)
+{
+    struct mq_attr attr;
+    if (mq_getattr(s->mq, &attr) != 0) {
+        perror("sysmond: mq_getattr");
+        return;
+    }
+
+    /* mq_receive() fails with EMSGSIZE if the buffer is smaller than the
+     * queue's mq_msgsize, even when the actual message is smaller. */
+    char buf[MSG_BUF_SIZE];
+    if (attr.mq_msgsize > (long)sizeof(buf)) {
+        fprintf(stderr, "sysmond: %s messages are too big\n", s->queue);
+        return;
+    }
+
+    for (;;) {
+        unsigned prio;
+        ssize_t n = mq_receive(s->mq, buf, (size_t)attr.mq_msgsize, &prio);
+
+        if (n == (ssize_t)s->size) {
+            memcpy(s->data, buf, s->size);
+            s->have_data = 1;
+            s->last_rx = time(NULL);
+            s->last_prio = prio;
+        } else if (n >= 0) {
+            fprintf(stderr, "sysmond: %s: message of %zd bytes, expected %zu\n",
+                    s->queue, n, s->size);
+        } else if (errno == EINTR) {
+            continue;
+        } else if (errno == EAGAIN) {
+            return;     /* queue empty */
+        } else {
+            perror("sysmond: mq_receive");
+            return;
+        }
+    }
+}
+
+/* Number of messages waiting in a queue, or -1 if unknown. */
+static long queued_messages(const struct sensor *s)
+{
+    struct mq_attr attr;
+    if (s->mq == (mqd_t)-1 || mq_getattr(s->mq, &attr) != 0)
+        return -1;
+    return attr.mq_curmsgs;
 }
 
 /* ---------- starting and stopping sensors ---------- */
@@ -104,10 +188,8 @@ static int sensor_path(const char *name, char *out, size_t size)
 }
 
 /* fork() a child and execve() the sensor program in it.
- * arg1: optional first argument for the sensor (NULL: none).
- * child_close_fd: a descriptor the child must close before exec (-1: none).
  * Returns the child's PID, or -1 on failure. */
-static pid_t spawn(struct sensor *s, char *arg1, int child_close_fd)
+static pid_t spawn(struct sensor *s)
 {
     char path[PATH_MAX];
     if (sensor_path(s->name, path, sizeof(path)) != 0)
@@ -115,7 +197,7 @@ static pid_t spawn(struct sensor *s, char *arg1, int child_close_fd)
 
     /* argv[0] is, by convention, the path the program was started from.
      * It's also what `ps` shows, e.g. ".../bin/cpu_sensor". */
-    char *argv[] = { path, arg1, NULL };
+    char *argv[] = { path, NULL };
 
     /* Flush first, or text still waiting in our stdout buffer would be
      * copied into the child too. */
@@ -128,9 +210,13 @@ static pid_t spawn(struct sensor *s, char *arg1, int child_close_fd)
     }
 
     if (pid == 0) {
-        /* Child: close what it must not hold, then become the sensor. */
-        if (child_close_fd >= 0)
-            close(child_close_fd);
+        /* Child: it inherited our read descriptors for all three queues. A
+         * sensor only writes to its own queue (it opens it by name), so
+         * close them before becoming the sensor. */
+        for (int i = 0; i < NUM_SENSORS; i++) {
+            if (sensors[i].mq != (mqd_t)-1)
+                mq_close(sensors[i].mq);
+        }
         execve(path, argv, environ);
         /* execve only returns if it failed. */
         perror(path);
@@ -144,7 +230,9 @@ static pid_t spawn(struct sensor *s, char *arg1, int child_close_fd)
 }
 
 /* Collect any sensors that have exited, without blocking. A child that has
- * exited stays a "zombie" until its parent calls waitpid() on it. */
+ * exited stays a "zombie" until its parent calls waitpid() on it.
+ * With message queues this is the only way to notice that a sensor died:
+ * unlike a pipe, a queue gives no end-of-file when its writer is gone. */
 static void reap_sensors(void)
 {
     int status;
@@ -178,81 +266,6 @@ static void stop_sensors(void)
     }
 }
 
-/* ---------- IPC channels ---------- */
-
-/* Set once each FIFO is created, so cleanup only removes FIFOs this run
- * made (never, say, a regular file that happened to be at that path). */
-static int made_cpu_fifo = 0, made_proc_fifo = 0;
-
-/* Create a fresh FIFO at path. A FIFO left over from a run that was killed
- * is removed first; anything else at that path is an error. */
-static int make_fifo(const char *path)
-{
-    struct stat st;
-    if (lstat(path, &st) == 0) {
-        if (!S_ISFIFO(st.st_mode)) {
-            fprintf(stderr, "sysmond: %s exists and is not a FIFO\n", path);
-            return -1;
-        }
-        if (unlink(path) != 0) {
-            perror(path);
-            return -1;
-        }
-    } else if (errno != ENOENT) {
-        perror(path);
-        return -1;
-    }
-
-    if (mkfifo(path, 0600) != 0) {
-        perror(path);
-        return -1;
-    }
-    return 0;
-}
-
-static void close_channel(struct sensor *s)
-{
-    if (s->fd >= 0) {
-        close(s->fd);
-        s->fd = -1;
-    }
-}
-
-/* Read every complete struct waiting on a sensor's channel and keep the
- * newest one. The fd is non-blocking, so read() returns -1 with EAGAIN once
- * the pipe is empty, instead of waiting. */
-static void drain_channel(struct sensor *s)
-{
-    char buf[64];   /* larger than the largest struct */
-
-    while (s->fd >= 0) {
-        ssize_t n = read(s->fd, buf, s->size);
-
-        if (n == (ssize_t)s->size) {
-            memcpy(s->data, buf, s->size);
-            s->have_data = 1;
-            s->last_rx = time(NULL);
-        } else if (n == 0) {
-            /* End of file: the sensor closed its end (it exited). Stop
-             * polling this fd, or poll() would report it again forever. */
-            close_channel(s);
-        } else if (n > 0) {
-            /* Can't happen: every write is one whole struct of at most
-             * PIPE_BUF bytes, which the kernel delivers in one piece. */
-            fprintf(stderr, "sysmond: %s sent %zd of %zu bytes, closing\n",
-                    s->name, n, s->size);
-            close_channel(s);
-        } else if (errno == EINTR) {
-            continue;
-        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return;     /* nothing more to read right now */
-        } else {
-            perror("sysmond: read");
-            close_channel(s);
-        }
-    }
-}
-
 /* ---------- report ---------- */
 
 #define ANSI_CLEAR "\033[H\033[2J"
@@ -274,12 +287,18 @@ static void describe_exit(int status, char *out, size_t size)
         snprintf(out, size, "stopped");
 }
 
-/* Print a section title plus any warning about the sensor.
+/* Print a section title, the queue state and any warning about the sensor.
  * Returns 1 if there is data to print under it. */
 static int print_heading(const char *title, const struct sensor *s)
 {
     printf("%s%s%s\n", bold, title, reset);
     long age = (long)(time(NULL) - s->last_rx);
+
+    if (s->have_data) {
+        printf("  priority %u%s | queue %ld/%d messages\n", s->last_prio,
+               s->last_prio >= PRIO_HIGH ? " (HIGH)" : "",
+               queued_messages(s), MAX_MESSAGES);
+    }
 
     if (s->pid == 0) {
         printf("  %s(%s was not started)%s\n", red, s->name, reset);
@@ -337,9 +356,13 @@ static void print_report(int ansi)
                percent(swap_used, m->swap_total));
     }
 
-    if (print_heading("CPU load", &sensors[CPU]))
+    if (print_heading("CPU load", &sensors[CPU])) {
         printf("  1 min: %.2f   5 min: %.2f   15 min: %.2f\n",
                cpu_data.load1, cpu_data.load5, cpu_data.load15);
+        if (sensors[CPU].last_prio >= PRIO_HIGH)
+            printf("  %sHIGH LOAD: 1 min load above %.2f%s\n",
+                   red, CPU_HIGH_LOAD, reset);
+    }
 
     if (print_heading("Processes", &sensors[PROC]))
         printf("  Running: %d\n", proc_data.total_procs);
@@ -348,7 +371,7 @@ static void print_report(int ansi)
     for (int i = 0; i < NUM_SENSORS; i++) {
         const struct sensor *s = &sensors[i];
         printf("  %-12s pid %-7d %-8s via %s\n", s->name, (int)s->pid,
-               s->alive ? "running" : "stopped", s->channel);
+               s->alive ? "running" : "stopped", s->queue);
     }
 
     printf(ansi ? "\n(Ctrl+C to quit)\n" : "\n");
@@ -371,8 +394,7 @@ int main(void)
 
     /* SIGINT = Ctrl+C, SIGTERM = `kill`. No SA_RESTART: a signal makes
      * poll() return early with EINTR, so the loop notices the flag at once.
-     * Installed before forking; execve() resets them to default in the
-     * sensors. */
+     * The sensors install their own handlers after execve(). */
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_stop_signal;
@@ -380,53 +402,18 @@ int main(void)
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
-    /* 1. Named pipes for cpu_sensor and proc_sensor. */
-    if (make_fifo(CPU_FIFO_PATH) != 0) {
-        ok = 0;
-        goto cleanup;
+    /* 1. Create the three queues before any sensor starts, so each sensor's
+     * mq_open() finds its queue. */
+    for (int i = 0; i < NUM_SENSORS; i++) {
+        if (create_queue(&sensors[i]) != 0) {
+            ok = 0;
+            goto cleanup;
+        }
     }
-    made_cpu_fifo = 1;
-    if (make_fifo(PROC_FIFO_PATH) != 0) {
-        ok = 0;
-        goto cleanup;
-    }
-    made_proc_fifo = 1;
 
-    /* 2. Anonymous pipe for mem_sensor: pipefd[0] = read, pipefd[1] = write. */
-    int pipefd[2];
-    if (pipe(pipefd) != 0) {
-        perror("pipe");
-        ok = 0;
-        goto cleanup;
-    }
-    /* FD_CLOEXEC: the read end closes automatically in any program we
-     * execve(), so no sensor ever holds it by accident. */
-    fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
-    fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
-    sensors[MEM].fd = pipefd[0];
-
-    char fd_arg[16];
-    snprintf(fd_arg, sizeof(fd_arg), "%d", pipefd[1]);
-    spawn(&sensors[MEM], fd_arg, pipefd[0]);
-
-    /* The parent never writes to the pipe. Closing our write end also means
-     * that when mem_sensor exits, no writer is left and we get end-of-file. */
-    close(pipefd[1]);
-
-    /* 3. The FIFO sensors. pipefd[0] is passed so the children close it. */
-    spawn(&sensors[CPU], NULL, pipefd[0]);
-    spawn(&sensors[PROC], NULL, pipefd[0]);
-
-    /* 4. Open the FIFOs for reading, after every fork so no child inherits
-     * them. O_NONBLOCK matters: a normal open waits until a writer opens the
-     * other end, which would hang forever if a sensor failed to start. */
-    sensors[CPU].fd  = open(CPU_FIFO_PATH,  O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    sensors[PROC].fd = open(PROC_FIFO_PATH, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (sensors[CPU].fd < 0 || sensors[PROC].fd < 0) {
-        perror("sysmond: open FIFO");
-        ok = 0;
-        goto cleanup;
-    }
+    /* 2. Start the sensors. */
+    for (int i = 0; i < NUM_SENSORS; i++)
+        spawn(&sensors[i]);
 
     int ansi = isatty(STDOUT_FILENO);
     if (ansi) {
@@ -439,9 +426,12 @@ int main(void)
     long next_redraw = now_ms() + 300;
 
     while (!stop_requested) {
+        /* On Linux a message queue descriptor is a file descriptor, so
+         * poll() can wait on all three queues at once. POLLIN = a message
+         * is waiting. */
         struct pollfd pfd[NUM_SENSORS];
         for (int i = 0; i < NUM_SENSORS; i++) {
-            pfd[i].fd = sensors[i].fd;    /* poll() skips negative fds */
+            pfd[i].fd = (int)sensors[i].mq;
             pfd[i].events = POLLIN;
             pfd[i].revents = 0;
         }
@@ -459,11 +449,9 @@ int main(void)
             break;
         }
 
-        /* POLLIN = data waiting. POLLHUP = the writer is gone. Either way,
-         * read: it returns the remaining data and then end-of-file. */
         for (int i = 0; i < NUM_SENSORS; i++) {
-            if (pfd[i].revents & (POLLIN | POLLHUP | POLLERR))
-                drain_channel(&sensors[i]);
+            if (pfd[i].revents & POLLIN)
+                drain_queue(&sensors[i]);
         }
 
         reap_sensors();
@@ -481,12 +469,16 @@ cleanup:
     if (ok)
         printf("sysmond: stopping sensors...\n");
     stop_sensors();
-    for (int i = 0; i < NUM_SENSORS; i++)
-        close_channel(&sensors[i]);
-    if (made_cpu_fifo)
-        unlink(CPU_FIFO_PATH);
-    if (made_proc_fifo)
-        unlink(PROC_FIFO_PATH);
+    for (int i = 0; i < NUM_SENSORS; i++) {
+        if (sensors[i].mq != (mqd_t)-1) {
+            mq_close(sensors[i].mq);
+            sensors[i].mq = (mqd_t)-1;
+        }
+        /* Unlink only the queues this run created. A queue isn't deleted by
+         * closing it: like a file, it stays until it is unlinked. */
+        if (sensors[i].made_queue)
+            mq_unlink(sensors[i].queue);
+    }
     printf("sysmond: stopped\n");
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

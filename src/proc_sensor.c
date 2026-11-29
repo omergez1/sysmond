@@ -1,16 +1,22 @@
 /*
  * proc_sensor - counts running processes (numeric directories in /proc, one
- * per PID) every SAMPLE_INTERVAL seconds and writes the count as a binary
- * ProcData struct to the named pipe PROC_FIFO_PATH, which sysmond creates
+ * per PID) every SAMPLE_INTERVAL seconds and sends the count as one ProcData
+ * message to the POSIX message queue PROC_QUEUE_NAME, which sysmond creates
  * and reads.
+ *
+ * It stops cleanly (mq_close, exit 0) on SIGTERM or SIGINT, and by itself
+ * if sysmond is gone.
  */
 
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mqueue.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <sysmon_ipc.h>
@@ -52,45 +58,51 @@ static int count_processes(void)
     return count;
 }
 
-/* Write all len bytes, retrying on partial writes and EINTR.
- * Returns 0 on success, -1 on error. */
-static int write_full(int fd, const void *buf, size_t len)
+/* Set by SIGTERM (sysmond stopping us) or SIGINT (Ctrl+C). */
+static volatile sig_atomic_t stop_requested = 0;
+
+static void on_stop_signal(int sig)
 {
-    const char *p = buf;
-    while (len > 0) {
-        ssize_t n = write(fd, p, len);
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            return -1;
-        }
-        p += n;
-        len -= (size_t)n;
-    }
-    return 0;
+    (void)sig;
+    stop_requested = 1;
 }
 
 int main(void)
 {
-    /* Waits until sysmond opens the FIFO for reading. No O_CREAT: if the
-     * FIFO doesn't exist, fail instead of creating a regular file. */
-    int fd = open(PROC_FIFO_PATH, O_WRONLY);
-    if (fd < 0) {
-        perror("proc_sensor: open " PROC_FIFO_PATH);
+    /* No SA_RESTART: the signal also cuts sleep() short, so we stop at once. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
+    /* A queue has no SIGPIPE: if sysmond dies we get a new parent, so stop. */
+    pid_t parent = getppid();
+
+    /* No O_CREAT: sysmond creates the queue. O_NONBLOCK: a full queue makes
+     * mq_send() fail with EAGAIN instead of waiting forever. */
+    mqd_t mq = mq_open(PROC_QUEUE_NAME, O_WRONLY | O_NONBLOCK);
+    if (mq == (mqd_t)-1) {
+        perror("proc_sensor: mq_open " PROC_QUEUE_NAME);
         return EXIT_FAILURE;
     }
 
+    int status = EXIT_SUCCESS;
     ProcData data;
-    while (1) {
+
+    while (!stop_requested && getppid() == parent) {
         data.total_procs = count_processes();
-        if (data.total_procs >= 0) {
-            /* No reader left (sysmond exited) -> SIGPIPE ends this process. */
-            if (write_full(fd, &data, sizeof(data)) != 0) {
-                perror("proc_sensor: write");
-                close(fd);
-                return EXIT_FAILURE;
-            }
+        if (data.total_procs >= 0 &&
+            mq_send(mq, (const char *)&data, sizeof(data), PRIO_NORMAL) != 0 &&
+            errno != EAGAIN && errno != EINTR) {
+            perror("proc_sensor: mq_send");
+            status = EXIT_FAILURE;
+            break;
         }
         sleep(SAMPLE_INTERVAL);
     }
+
+    mq_close(mq);
+    return status;
 }
