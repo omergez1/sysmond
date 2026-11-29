@@ -2,7 +2,7 @@
 
 A small Linux system monitor written in C. Three sensor processes collect memory, CPU load and process statistics from `/proc` and send them to a supervisor daemon, `sysmond`, which prints a live status report in the terminal.
 
-This branch, **`phase3`**, is **v3.0**: separate processes that communicate through real Linux IPC, which is an anonymous pipe and two named pipes (FIFOs), carrying binary C structs. See [sysmond-phase-3-guide.md](sysmond-phase-3-guide.md) for the assignment.
+This branch, **`phase4`**, is **v4.0**: the same supervised multi-process design as v3.0 (`sysmond` starts the sensors with `fork()` + `execve()`), but the data now travels through **POSIX message queues** instead of a pipe and FIFOs. See [sysmond-phase-4-guide.md](sysmond-phase-4-guide.md) for the assignment.
 
 ## Versions and branches
 
@@ -10,31 +10,49 @@ This branch, **`phase3`**, is **v3.0**: separate processes that communicate thro
 |--------|---------|--------|
 | `phase1` | v1.0 | Sensor processes write text files in `/tmp/sysmon/`, and `sysmond` reads them |
 | `phase2` | v2.0 | One multi-threaded process: shared struct, mutex, condition-variable alert |
-| **`phase3`** | **v3.0** | Sensor processes send binary structs to `sysmond` over a pipe and FIFOs |
+| `phase3` | v3.0 | Sensor processes send binary structs to `sysmond` over a pipe and FIFOs |
+| `phase3.1` | v3.1 | v3.0 where each sensor has a different update interval |
+| `phase3b` | v3b | v3.0 with a watchdog that restarts crashed sensors |
+| **`phase4`** | **v4.0** | Sensor processes send structs to `sysmond` over POSIX message queues, with priorities |
 
-`main` holds v1.0 followed by v2.0. Each version is also tagged (`git checkout v1.0`, `v2.0`, `v3.0`).
+Each version is also tagged (`git checkout v1.0`, `v2.0`, `v3.0`, `v3.1`, `v4.0`).
 
 ## How it works
 
 ```
-                  sysmond  (supervisor: fork + execve, poll, cleanup)
-                     ^                  ^                    ^
-   anonymous pipe    |   named pipe     |   named pipe       |
-   (fd in argv[1])   |   /tmp/sysmon_cpu.fifo                /tmp/sysmon_proc.fifo
-                     |                  |                    |
-               mem_sensor          cpu_sensor           proc_sensor
-            /proc/meminfo        /proc/loadavg        /proc/<pid>/ count
-              -> MemData           -> CpuData           -> ProcData
+                  sysmond  (supervisor: mq_open, fork + execve, poll, mq_receive, cleanup)
+                     ^                    ^                    ^
+                     |                    |                    |
+              /sysmon_mem_mq       /sysmon_cpu_mq       /sysmon_proc_mq      POSIX message queues
+                     |                    |                    |             (max 10 messages each)
+               mem_sensor            cpu_sensor           proc_sensor
+            /proc/meminfo          /proc/loadavg        /proc/<pid>/ count
+              -> MemData             -> CpuData           -> ProcData
+              priority 1          priority 10 if load1 > 1.50,   priority 1
+                                  else 1
 ```
 
-1. `sysmond` creates the two FIFOs with `mkfifo()`. A FIFO left behind by a run that was killed is replaced. If anything else is at that path, `sysmond` stops with an error.
-2. It creates an anonymous pipe with `pipe()`. It forks and `execve`s `mem_sensor`, passing the pipe's write end as a number in `argv[1]` (for example `mem_sensor 4`). Then the parent closes its copy of the write end.
-3. It forks and `execve`s `cpu_sensor` and `proc_sensor`. Each opens its FIFO with `O_WRONLY`.
-4. It opens both FIFOs with `O_RDONLY | O_NONBLOCK`. Non-blocking matters here. A normal open waits for a writer, so it would hang forever if a sensor failed to start.
-5. Every second, each sensor writes one struct (`inc/sysmon_ipc.h`) as raw bytes. Every struct is smaller than `PIPE_BUF`, so each write arrives whole.
-6. `sysmond` waits on all three channels at once with `poll()`, keeps the newest struct from each, and redraws the report every second.
+1. `sysmond` removes any queue left over from an earlier run (`mq_unlink`), then creates the three queues with `mq_open(O_CREAT | O_EXCL | O_RDONLY | O_NONBLOCK, 0666, &attr)`. Each queue holds up to `MAX_MESSAGES` (10) messages of exactly one struct (`mq_msgsize = sizeof(...)`). The queues are created **before** any fork, so they exist when the sensors start.
+2. It forks and `execve`s the three sensors. Before `execve()`, each child `mq_close()`s the three read descriptors it inherited from `sysmond`.
+3. Each sensor opens its own queue by name with `O_WRONLY | O_NONBLOCK` and sends one struct per second with `mq_send()`.
+4. `sysmond` waits on all three queues at once with `poll()` (on Linux a queue descriptor is a file descriptor). It receives with `mq_receive()`, keeps the newest struct and its priority, and redraws the report every second.
 
-**Descriptor hygiene:** each child holds only its own channel. The pipe's read end is marked `FD_CLOEXEC`, and the FIFOs are opened after all the forks. You can check with `ls -l /proc/<pid>/fd`.
+### Message queues compared with pipes
+
+| | Pipe / FIFO (v3.0) | Message queue (v4.0) |
+|---|---|---|
+| Data | A stream of bytes | Separate messages: one `mq_send()` = one `mq_receive()`, always whole |
+| Order | First in, first out | By **priority** (higher first), then first in, first out |
+| Without a reader | Writer gets SIGPIPE / EPIPE | Messages wait in the queue until it is full |
+| Writer dies | Reader gets end-of-file | Nothing visible in the queue; `sysmond` finds out through `waitpid()` |
+| Lifetime | Pipe: until the last fd closes. FIFO: until `unlink()` | Until `mq_unlink()`, even with no process using it |
+| Visible in | `/tmp/sysmon_*.fifo` | `/dev/mqueue/sysmon_*` |
+
+**What this means for the code:**
+- **Priorities:** `cpu_sensor` sends priority **10** while the 1-minute load is above **1.50**, otherwise 1. The report shows the priority of each section's latest message and marks `HIGH LOAD`.
+- **No SIGPIPE:** a queue doesn't tell a writer that the reader is gone. So each sensor remembers its parent PID and stops when `getppid()` changes (when `sysmond` dies, the sensor is given a new parent). The sensors also open their queue with `O_NONBLOCK`: if the queue is full because `sysmond` isn't reading, `mq_send()` fails with `EAGAIN` and that sample is dropped, instead of the sensor waiting forever.
+- **No EOF:** a dead sensor leaves its queue silent, so `poll()` doesn't spin. `waitpid(WNOHANG)` in the main loop reports it as `SENSOR DOWN`.
+- **Clean stop of the sensors:** on SIGTERM (from `sysmond`) or SIGINT (Ctrl+C), each sensor leaves its loop, calls `mq_close()` and exits with code 0.
 
 ## Building
 
@@ -42,6 +60,8 @@ This branch, **`phase3`**, is **v3.0**: separate processes that communicate thro
 make          # builds bin/sysmond, bin/mem_sensor, bin/cpu_sensor, bin/proc_sensor
 make clean
 ```
+
+The code compiles with `-Wall -Wextra -Werror` and links with `-lrt` (`LDFLAGS`), the library for the `mq_*` functions.
 
 ## Running
 
@@ -52,32 +72,37 @@ Run only the supervisor. It starts the sensors itself:
 ```
 
 ```
-========== sysmon v3.0 report 2026-11-18 15:31:24 ==========
+========== sysmon v4.0 report 2026-11-29 08:42:22 ==========
 Memory
+  priority 1 | queue 0/10 messages
   Total:        7481.0 MB
-  Used:         3418.7 MB (45.7%)
-  Free:         1191.6 MB
-  Available:    4062.3 MB
+  Used:         2883.4 MB (38.5%)
+  Free:         2392.6 MB
+  Available:    4597.6 MB
   Swap:            0.0 / 4916.0 MB used (0.0%)
 CPU load
-  1 min: 0.39   5 min: 0.27   15 min: 0.14
+  priority 10 (HIGH) | queue 0/10 messages
+  1 min: 1.72   5 min: 0.80   15 min: 0.47
+  HIGH LOAD: 1 min load above 1.50
 Processes
-  Running: 365
+  priority 1 | queue 0/10 messages
+  Running: 367
 Sensors
-  mem_sensor   pid 15036   running  via anonymous pipe
-  cpu_sensor   pid 15037   running  via /tmp/sysmon_cpu.fifo
-  proc_sensor  pid 15038   running  via /tmp/sysmon_proc.fifo
+  mem_sensor   pid 5912    running  via /sysmon_mem_mq
+  cpu_sensor   pid 5913    running  via /sysmon_cpu_mq
+  proc_sensor  pid 5914    running  via /sysmon_proc_mq
 ```
 
-In a terminal the screen redraws in place with color. Redirected to a file, it's plain text.
+`queue N/10` is the number of messages waiting in that queue (`mq_curmsgs`). It is normally 0, because `sysmond` receives each message as soon as it arrives. In a terminal the screen redraws in place with color. Redirected to a file, it's plain text.
 
 ## Shutdown and failures
 
 | Situation | What happens |
 |-----------|--------------|
-| Ctrl+C or `kill` on `sysmond` | The handler sets a flag, which ends the main loop. Then: SIGTERM to each sensor, `waitpid()` for each, close all descriptors, `unlink()` both FIFOs. Exit code 0. |
-| A sensor dies | `sysmond` keeps running and shows `SENSOR DOWN: <name> killed by signal N`. The child is reaped (no zombie), and its channel is closed so `poll()` doesn't spin. |
-| `sysmond` is killed with `kill -9` | Each sensor's next write gets SIGPIPE (no reader left), so the sensors exit by themselves within about 1 s. The FIFO files stay behind and are replaced on the next start. |
+| Ctrl+C or `kill` on `sysmond` | The handler sets a flag, which ends the main loop. Then: SIGTERM to each sensor, `waitpid()` for each, `mq_close()` and `mq_unlink()` for each queue. Exit code 0. The handler itself only sets the flag, because functions like `printf` and `mq_unlink` are not safe to call inside a signal handler. |
+| A sensor dies | `sysmond` keeps running and shows `SENSOR DOWN: <name> killed by signal N` (or `exited with code 0` after a SIGTERM). The child is reaped, so there's no zombie. |
+| `sysmond` is killed with `kill -9` | The sensors see that their parent changed and exit within about 1 s. The queues stay in `/dev/mqueue` and are replaced on the next start. |
+| `sysmond` stops reading (e.g. `kill -STOP`) | The queues fill up to 10 messages. The sensors keep running and drop new samples (`EAGAIN`). After `kill -CONT`, `sysmond` empties the queues and continues. |
 | A sensor program is missing | The child exits with code 127, and the report shows `SENSOR DOWN: ... exited with code 127`. Nothing hangs. |
 
 ## Checking that it works
@@ -86,19 +111,25 @@ In a second terminal while `sysmond` runs:
 
 ```bash
 ps -f -C sysmond,mem_sensor,cpu_sensor,proc_sensor   # sysmond + 3 sensors; sensors' PPID = sysmond's PID
-ls -l /tmp/sysmon_*.fifo                   # type 'p' = named pipe
-ls -l /proc/$(pgrep -x cpu_sensor)/fd      # only 0, 1, 2 and its own FIFO
+ls -l /dev/mqueue                          # the three queues
+cat /dev/mqueue/sysmon_*                   # QSIZE = bytes waiting (normally 0)
+ls -l /proc/$(pgrep -x cpu_sensor)/fd      # only 0, 1, 2 and /sysmon_cpu_mq (write-only)
 ```
 
-`ps -C` selects processes by program name, so it finds `sysmond` however it was started. The guide's `ps -ef | grep bin/` also works, but it matches every program in `/usr/bin` too. Add `| grep -v -e grep -e /usr/` to hide those.
+`ps -C` selects processes by program name. The guide's `ps -ef | grep bin/` also works, but it matches every program in `/usr/bin` too. Add `| grep -v -e grep -e /usr/` to hide those.
 
-After Ctrl+C, the same commands should show no sensors and no FIFO files.
+After Ctrl+C, the same commands should show no sensors, and `/dev/mqueue` should be empty.
 
-Run a sensor by hand to see its raw binary output, decoded:
+To see a high-priority message, raise the load for about 30 s (stop it with `pkill -x yes`):
 ```bash
-./bin/mem_sensor | head -c 120 | od -An -t d8 -w40
+for i in 1 2 3 4; do (exec yes > /dev/null) & done
 ```
-This takes 3 records (3 × 40 bytes, one per second) and prints each as 5 numbers in kB: MemTotal, MemFree, MemAvailable, SwapTotal, SwapFree. Once `head` has its 120 bytes it exits, and `mem_sensor`'s next write gets SIGPIPE, so it stops by itself. That's the same mechanism that stops the sensors if `sysmond` is killed.
+
+To see a queue fill up, pause `sysmond` for 15 s:
+```bash
+kill -STOP $(pgrep -x sysmond); sleep 15; cat /dev/mqueue/sysmon_mem_mq   # QSIZE:400 = 10 x 40 bytes
+kill -CONT $(pgrep -x sysmond)
+```
 
 ## Project layout
 
@@ -108,12 +139,13 @@ This takes 3 records (3 × 40 bytes, one per second) and prints each as 5 number
 ├── README.md
 ├── sysmond-phase-1-guide.md
 ├── sysmond-phase-3-guide.md
+├── sysmond-phase-4-guide.md
 ├── inc/
-│   └── sysmon_ipc.h     # MemData, CpuData, ProcData, FIFO paths, version
+│   └── sysmon_ipc.h     # queue names, MAX_MESSAGES, priorities, MemData, CpuData, ProcData, version
 ├── src/
-│   ├── sysmond.c        # supervisor: FIFOs, pipe, fork/execve, poll loop, cleanup
-│   ├── mem_sensor.c     # writes MemData to the fd given in argv[1]
-│   ├── cpu_sensor.c     # writes CpuData to /tmp/sysmon_cpu.fifo
-│   └── proc_sensor.c    # writes ProcData to /tmp/sysmon_proc.fifo
+│   ├── sysmond.c        # supervisor: queues, fork/execve, poll loop, cleanup
+│   ├── mem_sensor.c     # sends MemData to /sysmon_mem_mq
+│   ├── cpu_sensor.c     # sends CpuData to /sysmon_cpu_mq (priority 10 on high load)
+│   └── proc_sensor.c    # sends ProcData to /sysmon_proc_mq
 └── bin/                 # built programs (not tracked by git)
 ```
